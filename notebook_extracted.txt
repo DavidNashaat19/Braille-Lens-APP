@@ -1,0 +1,379 @@
+--- Cell 0 ---
+from google.colab import drive
+drive.mount('/content/drive')
+
+!pip install ultralytics -q
+
+import os
+import re
+import sys
+import time
+import logging
+from pathlib import Path
+from typing import Optional, Dict, List
+from collections import Counter
+
+import yaml
+import torch
+import matplotlib.pyplot as plt
+
+# ── Logging Configuration ───────────────────────────────────────────────────
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(message)s",
+    datefmt="%H:%M:%S",
+    handlers=[logging.StreamHandler(sys.stdout)]
+)
+log = logging.getLogger("BraillePipeline")
+
+# ── Constants & Configuration Paths ─────────────────────────────────────────
+DATASET_ROOT    = "/content/drive/MyDrive/ML Project/AngelinaDataset/books"
+YAML_PATH       = "/content/braille_books.yaml"
+TRAIN_TXT_NORM  = "/content/train_all_norm.txt"
+VAL_TXT_NORM    = "/content/val_all_norm.txt"
+RUNS_OUTPUT_DIR = "/content/drive/MyDrive/ML Project/YOLO_Runs"
+
+# Fixed 63-Class English Braille Character Set Mapping
+CLASS_NAMES = [
+    'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j', 'k', 'l', 'm', 'n', 'o', 'p', 'q', 'r', 's', 't', 'u', 'v', 'w', 'x', 'y', 'z',
+    'ch', 'gh', 'sh', 'th', 'wh', 'ed', 'er', 'ou', 'ow', 'w_sign',
+    'and', 'for', 'of', 'the', 'with',
+    'ar', 'ing', 'ble', 'com',
+    'st', 'ch_sign', 'to', 'into', 'by', 'was', 'were', 'his', 'in', 'en',
+    'capital', 'number', 'dot_5', 'dot_4_5', 'dot_4_5_6', 'dot_5_6', 'accent', 'italic'
+]
+
+print('\n✅ Libraries imported and workspace paths mapped.')
+print(f'🖥️  Target Hardware Runtime: {torch.cuda.get_device_name(0) if torch.cuda.is_available() else "None (Using CPU)"}')
+
+--- Cell 1 ---
+def setup_environment() -> dict:
+    """Creates directory trees and ensures output anchors are built."""
+    log.info("── Setup Environment ─────────────────────────────────────────")
+    os.makedirs(RUNS_OUTPUT_DIR, exist_ok=True)
+    log.info(f"   Outputs mapped to: {RUNS_OUTPUT_DIR}")
+    return {
+        "dataset_root": DATASET_ROOT,
+        "yaml_path": YAML_PATH,
+        "train_txt_norm": TRAIN_TXT_NORM,
+        "val_txt_norm": VAL_TXT_NORM,
+        "runs_dir": RUNS_OUTPUT_DIR
+    }
+
+def normalize_all_splits(new_root: Optional[str] = None) -> None:
+    """
+    Parses structural text manifest paths from raw folders, normalizes them
+    to resolve structural variance, and generates output tracking splits.
+    """
+    log.info("── Normalizing Text Manifest Split Targets ────────────────────")
+    root_to_use = new_root if new_root else DATASET_ROOT
+
+    raw_train = os.path.join(root_to_use, "train_all.txt")
+    raw_val = os.path.join(root_to_use, "val_all.txt")
+
+    for raw_src, norm_dest in [(raw_train, TRAIN_TXT_NORM), (raw_val, VAL_TXT_NORM)]:
+        if not os.path.exists(raw_src):
+            log.warning(f"Source file {raw_src} missing. Skipping normalization for this split.")
+            continue
+
+        lines = Path(raw_src).read_text(encoding="utf-8").splitlines()
+        normalized_lines = []
+
+        for line in lines:
+            cleaned = line.strip()
+            if not cleaned:
+                continue
+            match = re.search(r'(AngelinaDataset/books/.*)$', cleaned)
+            if match:
+                parent_prefix = os.path.dirname(os.path.dirname(root_to_use))
+                normalized_lines.append(os.path.join(parent_prefix, match.group(1)))
+            else:
+                normalized_lines.append(cleaned)
+
+        Path(norm_dest).write_text("\n".join(normalized_lines), encoding="utf-8")
+        log.info(f"   Normalized {len(normalized_lines)} items → {norm_dest}")
+
+    yaml_payload = {
+        "path": "/content",
+        "train": TRAIN_TXT_NORM,
+        "val": VAL_TXT_NORM,
+        "names": {i: name for i, name in enumerate(CLASS_NAMES)}
+    }
+    with open(YAML_PATH, "w", encoding="utf-8") as f:
+        yaml.dump(yaml_payload, f, default_flow_style=False)
+    log.info(f"   Generated target runtime dataset config → {YAML_PATH}")
+
+--- Cell 2 ---
+def run_eda(train_manifest_path: str) -> dict:
+    """
+    Parses all YOLO label files found in the train manifest split, maps class indices,
+    calculates class imbalances, and renders a bar chart identifying minor classes.
+    """
+    log.info("── Exploratory Data Analysis (EDA) ──────────────────────────")
+    manifest = Path(train_manifest_path)
+    if not manifest.exists():
+        log.warning(f"Manifest file {train_manifest_path} not found. Skipping EDA.")
+        return {}
+
+    image_paths = manifest.read_text(encoding="utf-8").splitlines()
+    class_counter = Counter()
+
+    for img_path in image_paths:
+        if not img_path.strip():
+            continue
+        label_path_str = img_path.replace("/images/", "/labels/")
+        label_path = Path(os.path.splitext(label_path_str)[0] + ".txt")
+
+        if label_path.exists():
+            for line in label_path.read_text(encoding="utf-8").splitlines():
+                parts = line.strip().split()
+                if parts:
+                    class_id = int(parts[0])
+                    class_counter[class_id] += 1
+
+    if not class_counter:
+        log.warning("No labels found or parsed during EDA check.")
+        return {}
+
+    total_instances = sum(class_counter.values())
+    most_common_id, max_count = class_counter.most_common(1)[0]
+    least_common_id, min_count = class_counter.most_common()[-1]
+    imbalance_ratio = max_count / max(1, min_count)
+
+    log.info(f"   Total annotations discovered : {total_instances}")
+    log.info(f"   Most frequent class          : '{CLASS_NAMES[most_common_id]}' ({max_count} instances)")
+    log.info(f"   Least frequent class         : '{CLASS_NAMES[least_common_id]}' ({min_count} instances)")
+    log.info(f"   Dataset Imbalance Ratio      : {imbalance_ratio:.2f}x")
+
+    severe_threshold = max_count * 0.10
+    underrepresented_classes = [cid for cid, count in class_counter.items() if count < severe_threshold]
+    log.info(f"   ⚠️ {len(underrepresented_classes)} / {len(CLASS_NAMES)} classes are severely underrepresented (< 10% representation threshold).")
+
+    ids = list(range(len(CLASS_NAMES)))
+    counts = [class_counter[i] for i in ids]
+    labels = [CLASS_NAMES[i] for i in ids]
+
+    plt.figure(figsize=(16, 6))
+    colors = ['#d9534f' if count < severe_threshold else '#5cb85c' for count in counts]
+    plt.bar(labels, counts, color=colors, edgecolor='black')
+    plt.axhline(y=severe_threshold, color='r', linestyle='--', label='10% Threshold Target')
+    plt.title("Braille Class Label Distribution & Underrepresentation Profile", fontsize=14, fontweight='bold')
+    plt.xlabel("Class Identity Name", fontsize=11)
+    plt.ylabel("BBox Instance Occurrence Count", fontsize=11)
+    plt.xticks(rotation=90, fontsize=9)
+    plt.legend()
+    plt.tight_layout()
+    plt.show()
+
+    return class_counter
+
+--- Cell 3 ---
+def run_training(resume: bool = False) -> Optional[str]:
+    """Initializes YOLO11m and runs training with hard-tuned arguments."""
+    try:
+        from ultralytics import YOLO
+    except ModuleNotFoundError:
+        log.error("ultralytics is not installed. Run: pip install ultralytics -q")
+        raise
+
+    log.info("── Training Pipeline ────────────────────────────────────────")
+    log.info("   Model     : YOLO11m")
+    log.info("   imgsz     : 1024  |  batch : 4")
+    log.info("   Epochs    : 200   |  patience : 50")
+
+    # Dynamic execution device assignment
+    device_val = "cpu"
+    try:
+        if not torch.cuda.is_available():
+            log.warning("⚠️ No CUDA device detected — training will fallback to CPU.")
+            device_val = "cpu"
+        else:
+            gpu_name = torch.cuda.get_device_name(0)
+            vram_gb  = torch.cuda.get_device_properties(0).total_memory / 1e9
+            log.info(f"   Active CUDA Device: {gpu_name} ({vram_gb:.1f} GB VRAM)")
+            device_val = 0
+    except Exception:
+        log.warning("Unable to verify torch device status. Using auto-inference.")
+        device_val = None
+
+    TRAIN_KWARGS: dict = dict(
+        data          = YAML_PATH,
+        project       = RUNS_OUTPUT_DIR,
+        name          = "Braille_YOLO11m_v1",
+        exist_ok      = True,
+
+        imgsz         = 1024,
+        batch         = 4,
+        amp           = True,
+        epochs        = 200,
+        patience      = 50,
+        warmup_epochs = 5,
+        close_mosaic  = 30,  # Turn off mosaic in final 30 epochs to stabilize
+
+        optimizer     = "AdamW",
+        lr0           = 0.0008,
+        lrf           = 0.008,          # Final LR ratio (cosine decay target)
+        momentum      = 0.937,          # SGD momentum / Adam beta1
+        nbs           = 64,             # Nominal batch size for LR scaling
+        cos_lr        = True,
+        weight_decay  = 0.0005,
+        warmup_momentum = 0.8,
+        warmup_bias_lr  = 0.1,
+
+        box           = 7.5,            # Box loss weight
+        cls           = 3.0,            # Classification weight emphasis
+        dfl           = 1.5,            # Distribution focal loss weight
+
+        mosaic        = 1.0,
+        copy_paste    = 0.5,
+        mixup         = 0.15,
+        erasing       = 0.1,            # Restored low value to safeguard tiny dots
+
+        hsv_h         = 0.015,          # HSV color augmentation parameters
+        hsv_s         = 0.5,
+        hsv_v         = 0.4,
+
+        fliplr        = 0.0,            # Mirror flips disabled to prevent semantic changes
+        flipud        = 0.0,
+        degrees       = 3.0,
+        translate     = 0.1,
+        scale         = 0.5,
+        shear         = 0.0,
+
+        seed          = 42,
+        deterministic = True,
+        max_det       = 600,            # Dense braille pages require high grid limits
+
+        device        = device_val,
+        workers       = 4,
+        overlap_mask  = False,
+        save_period   = 10,             # Local checkpoint save intervals
+        plots         = True,
+        verbose       = True
+    )
+
+    if resume:
+        last_ckpt = os.path.join(RUNS_OUTPUT_DIR, "Braille_YOLO11m_v1", "weights", "last.pt")
+        if not os.path.exists(last_ckpt):
+            log.warning(f"resume=True but path {last_ckpt} was missing. Starting clean.")
+            resume = False
+
+    model_source = (
+        os.path.join(RUNS_OUTPUT_DIR, "Braille_YOLO11m_v1", "weights", "last.pt")
+        if resume
+        else "yolo11m.pt"
+    )
+
+    log.info(f"   Initializing model context with: {model_source}")
+    model = YOLO(model_source)
+    best_pt: Optional[str] = None
+    t0 = time.time()
+
+    try:
+        results = model.train(resume=resume, **TRAIN_KWARGS)
+        best_pt = str(Path(results.save_dir) / "weights" / "best.pt")
+        log.info(f"✅ Full run successfully finalized in {(time.time() - t0) / 3600:.2f} hours.")
+    except RuntimeError as exc:
+        if "CUDA out of memory" in str(exc):
+            log.error("❌ Critical CUDA OOM Exception hit! Lower batch size or image size bounds.")
+        raise
+
+    return best_pt
+
+--- Cell 4 ---
+def run_evaluation(best_pt: Optional[str] = None) -> dict:
+    """Runs evaluation over the validation split using specific thresholds."""
+    try:
+        from ultralytics import YOLO
+    except ModuleNotFoundError:
+        log.error("ultralytics is not installed. Run: pip install ultralytics -q")
+        raise
+
+    log.info("── Evaluation Pipeline ──────────────────────────────────────")
+    if best_pt is None:
+        best_pt = os.path.join(RUNS_OUTPUT_DIR, "Braille_YOLO11m_v1", "weights", "best.pt")
+
+    if not os.path.exists(best_pt):
+        raise FileNotFoundError(f"Verification checkpoint file missing at: {best_pt}")
+
+    log.info(f"   Evaluating weights target checkpoint: {best_pt}")
+    model = YOLO(best_pt)
+    device_val = 0 if torch.cuda.is_available() else "cpu"
+
+    metrics = model.val(
+        data    = YAML_PATH,
+        imgsz   = 1024,
+        batch   = 4,
+        conf    = 0.001,   # Ultra-low confidence to capture all possible recall
+        iou     = 0.6,     # Strict target IOU
+        device  = device_val,
+        split   = "val",
+        verbose = True,
+        plots   = True
+    )
+
+    results_dict = metrics.results_dict
+    map50 = float(results_dict.get("metrics/mAP50(B)", 0.0))
+    map50_95 = float(results_dict.get("metrics/mAP50-95(B)", 0.0))
+    precision = float(results_dict.get("metrics/precision(B)", 0.0))
+    recall = float(results_dict.get("metrics/recall(B)", 0.0))
+
+    border = "─" * 60
+    log.info(border)
+    log.info("                 VALIDATION PERFORMANCE METRICS")
+    log.info(border)
+    log.info(f" mAP@0.50       : {map50:.4f} ({map50*100:.2f} %)")
+    log.info(f" mAP@0.50:0.95  : {map50_95:.4f}")
+    log.info(f" Precision      : {precision:.4f}")
+    log.info(f" Recall         : {recall:.4f}")
+    log.info(border)
+
+    # Expanded per-class tracking engine monitoring the 15 worst characters
+    try:
+        ap_per_class = metrics.box.ap50.tolist()
+        if ap_per_class:
+            worst_15 = sorted(enumerate(ap_per_class), key=lambda x: x[1])[:15]
+            log.info(" ⚠️  Top 15 Performance-Challenged Classes (Lowest AP@0.50):")
+            for idx, ap in worst_15:
+                name = CLASS_NAMES[idx] if idx < len(CLASS_NAMES) else f"Unknown({idx})"
+                log.info(f"   Class Index [{idx:>2}] Character '{name:<10}' : AP = {ap:.4f}")
+    except AttributeError:
+        log.debug("Per-class data attribute parsing unavailable on this environment variant.")
+
+    return {
+        "mAP50": map50,
+        "mAP50_95": map50_95,
+        "precision": precision,
+        "recall": recall
+    }
+
+--- Cell 5 ---
+def main(resume: bool = False, new_root: Optional[str] = None) -> dict:
+    log.info("============================================================")
+    log.info(" STARTING BRAILLE DETECTION PIPELINE")
+    log.info("============================================================")
+
+    # Stage 1: Build file architecture spaces
+    env_paths = setup_environment()
+
+    # Stage 2: Synchronize and balance paths configurations
+    normalize_all_splits(new_root=new_root)
+
+    # Stage 3: Process EDA analysis before training start
+    run_eda(TRAIN_TXT_NORM)
+
+    # Stage 4: Run Training Loop
+    best_pt_path = run_training(resume=resume)
+
+    # Stage 5: Run Post-Training Evaluation
+    if best_pt_path:
+        eval_metrics = run_evaluation(best_pt_path)
+        log.info(f"\n🏁 Pipeline execution cycle completed. Final mAP@0.50 = {eval_metrics['mAP50']:.4f}")
+    else:
+        log.error("❌ Pipeline failed to confirm a valid best.pt tracking point. Skipping validation stage.")
+
+    return env_paths
+
+# Trigger the entire operational flow
+pipeline_paths = main(resume=False)
+
